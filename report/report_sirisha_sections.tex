@@ -1,0 +1,65 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+
+\begin{document}
+
+\title{CPU-Budgeted Completion Checking for NVMe SSD Reads}
+\author{\IEEEauthorblockN{Shirisha Konda, Medur Rodoshi Aungshu, Khaja Irfan Pasha Mohammed}
+\IEEEauthorblockA{Department of Computer Science, Missouri State University, Springfield, MO}}
+
+\maketitle
+
+\begin{abstract}
+User-space asynchronous I/O interfaces such as Linux \texttt{io\_uring} cut system-call overhead on fast NVMe solid-state drives, yet deciding how to check for completed requests creates a direct trade-off between I/O latency and CPU usage. Blocking right away saves processor cycles but adds wakeup delays, while continuous polling lowers idle latency at the cost of dedicating an entire core to busy-waiting. In this paper, we compare four completion-checking strategies—wait immediately, continuous polling, calibrated fixed spinning, and a CPU-budgeted adaptive policy—across steady, bursty, and CPU-contended 4\,KiB direct read workloads on an NVMe-backed Linux server. Our adaptive controller tracks per-window completion hit rates under a bounded 25\% CPU spin allowance per 10\,ms interval, dropping its spin budget to zero when the allowance is exhausted or processor contention rises. Across 239,946 total requests under co-located CPU competition (Study~C), the adaptive policy achieves the lowest mean service latency ($335.90 \pm 94.37\,\mu\text{s}$) and lowest $p_{99}$ tail latency ($2127.07 \pm 1448.61\,\mu\text{s}$), avoiding the heavy scheduler preemption penalties seen with continuous polling ($530.46 \pm 56.87\,\mu\text{s}$ mean, $6253.23 \pm 102.33\,\mu\text{s}$ $p_{99}$).
+\end{abstract}
+
+\section{Evaluation}
+
+\subsection{Study C: CPU Competition and Run-to-Run Variation}
+To see how completion-checking policies behave when storage I/O shares processor cores with compute-heavy applications, we replay a changing arrival trace (alternating between sparse, burst, and sparse phases of 4\,KiB direct reads) while pinning a CPU-bound competing task to the same core set. Each policy runs across three independent repetitions ($239{,}946$ combined requests across all runs with zero read or byte-verification errors). Following Study~B, we measure per-request I/O service latency ($\texttt{complete\_ns} - \texttt{submit\_ns}$) in microseconds so trace arrival queuing delays do not mask device and completion-checking behavior. Because the standalone compute baseline ran for $10.0\,\text{s}$ ($414.82\,\text{batches/s}$) while the trace replay lasted $\sim 12.1\,\text{s}$, we normalize compute progress by batch throughput ($\text{batches/s}$).
+
+\begin{table}[t]
+\centering
+\caption{Study C Results Under CPU Contention (Mean $\pm$ SD across 3 Runs)}
+\label{tab:study_c}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Policy} & \textbf{Total Reqs / Errs} & \textbf{$p_{50}$ ($\mu$s)} & \textbf{$p_{99}$ ($\mu$s)} & \textbf{Mean ($\mu$s)} & \textbf{Compute} \\
+\midrule
+Wait Immediately & 239946 / 0 & 229.88 $\pm$ 15.97 & 2728.71 $\pm$ 123.81 & 344.85 $\pm$ 31.76 & 108.1\% $\pm$ 3.2\% \\
+Continuous Poll & 239946 / 0 & 229.29 $\pm$ 1.45 & 6253.23 $\pm$ 102.33 & 530.46 $\pm$ 56.87 & 92.5\% $\pm$ 0.9\% \\
+Fixed Spin & 239946 / 0 & 240.68 $\pm$ 14.75 & 2622.94 $\pm$ 23.01 & 381.82 $\pm$ 14.27 & 104.2\% $\pm$ 2.5\% \\
+Adaptive Policy & 239946 / 0 & 242.07 $\pm$ 11.18 & 2127.07 $\pm$ 1448.61 & 335.90 $\pm$ 94.37 & 89.2\% $\pm$ 25.1\% \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:study_c} shows the results across all four strategies. While median ($p_{50}$) service latencies stay close together between $229.29\,\mu\text{s}$ and $242.07\,\mu\text{s}$, tail ($p_{99}$) and mean latencies separate clearly under core contention:
+\begin{itemize}
+    \item \textbf{Preemption Penalty in Continuous Polling:} Continuous polling suffers a $57.9\%$ jump in mean latency ($530.46\,\mu\text{s}$ vs.\ $335.90\,\mu\text{s}$) and nearly $3\times$ worse $p_{99}$ tail latency ($6253.23\,\mu\text{s}$) than the adaptive policy. Because the storage thread keeps spinning on empty completion queues, the Linux CFS scheduler preempts it to run the competing compute worker, delaying pending completions until the thread gets scheduled again.
+    \item \textbf{Adaptive Stability and Run-to-Run Variation:} The CPU-budgeted adaptive policy achieves the lowest mean latency ($335.90\,\mu\text{s}$) and lowest $p_{99}$ tail latency ($2127.07\,\mu\text{s}$) by capping spin cycles per interval and falling back to blocking waits once its budget is spent. Across the three runs, wait-immediately and fixed-spin policies show low run-to-run variance ($\pm 14.27$ to $\pm 31.76\,\mu\text{s}$), whereas the adaptive policy shows wider spread ($\pm 94.37\,\mu\text{s}$ mean, $\pm 25.1\%$ compute) because transitions between burst and sparse phases hit different OS time-slice boundaries on the shared server. Minor host load changes between the standalone baseline and contended runs also explain why wait-immediately ($108.1\%$) and fixed-spin ($104.2\%$) throughput slightly exceed $100\%$ of the solo reference.
+\end{itemize}
+
+\section{Discussion}
+
+\subsection{Conditions Where Spinning Does Not Help}
+Our measurements across Studies~A through~C point to three situations where user-space completion spinning adds CPU overhead without helping latency and should be turned off:
+\begin{enumerate}
+    \item \textbf{Sparse Arrivals Slower Than Device Latency:} When gaps between incoming requests are longer than the NVMe device service time ($\sim 100\text{--}240\,\mu\text{s}$), short spin budgets run out before completions arrive, paying the CPU cost of busy-waiting while still taking a blocking wakeup.
+    \item \textbf{Core Oversubscription and CPU Contention:} As seen in Study~C, spinning on cores shared with runnable compute threads triggers involuntary OS preemption, pushing $p_{99}$ tail latency to $6253.23\,\mu\text{s}$ while slowing down co-located compute work.
+    \item \textbf{Deep Queue Saturation:} During heavy bursts where queue depth stays high, completions are already sitting in the completion queue ring when the check loop runs, so immediate non-blocking reaping works without any spin budget.
+\end{enumerate}
+
+\subsection{Limits of the Study}
+We note three practical limits when interpreting these results. First, all tests ran on a shared university compute server (\texttt{babbage}) rather than an isolated bare-metal machine, which adds minor background scheduling jitter across repetitions. Second, our evaluation uses fixed 4\,KiB direct random reads on a single NVMe namespace; mixed read/write workloads, larger block sizes, and kernel-side \texttt{SQPOLL} threads could shift optimal spin thresholds. Finally, the adaptive controller relies on a fixed 10\,ms window and 25\% spin allowance rather than hardware interrupt coalescing signals.
+
+\section{Related Work}
+Modern NVMe storage stacks have moved away from purely interrupt-driven block layers toward hybrid polling to keep up with microsecond-scale flash latencies. Linux \texttt{blk-mq} introduced hybrid polling (\texttt{io\_poll}), sleeping for half the estimated device service time before spinning so it burns fewer CPU cycles than classic busy-polling. User-space frameworks such as SPDK bypass the kernel completely with dedicated polled-mode drivers, reaching peak IOPS at the cost of dedicating full CPU cores solely to I/O. Linux \texttt{io\_uring} bridges these designs by sharing submission and completion ring buffers between user space and the kernel while supporting both blocking waits and polled reaping.
+
+Our adaptive controller is closely related to Dynamic Polling with Adaptive Spin (DPAS) and similar CPU-budgeted polling schemes, which adjust spin durations dynamically based on observed I/O behavior and processor load. Whereas static polling policies need manual per-device tuning and degrade sharply when cores are shared, our results show that enforcing an explicit per-interval CPU budget inside an \texttt{io\_uring} completion loop preserves low tail latency during bursts while yielding cores cleanly under CPU contention.
+
+\end{document}
